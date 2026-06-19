@@ -1,0 +1,6 @@
+﻿bin/
+wal/
+*.log
+*.class
+.vscode/
+.idea/
