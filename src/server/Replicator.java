@@ -96,7 +96,8 @@ public class Replicator {
             }
         } catch (Exception e) {
             closePeerConnection(peer);
-            // Under eventual consistency, we log and proceed. The peer will catch up (or recover via WAL/anti-entropy).
+            // Under eventual consistency, we log and proceed.
+            // Known limitation: the write is dropped, so the peer keeps a stale value until the key is written again.
             System.err.println("[Replicator] Failed to replicate to peer " + peer + " (Node may be down): " + e.getMessage());
         }
     }

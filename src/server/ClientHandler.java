@@ -1,6 +1,5 @@
 package server;
 
-import hashing.ConsistentHashRing;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.io.PrintWriter;
@@ -61,13 +60,10 @@ public class ClientHandler implements Runnable {
                 String responsibleNode = localNode.getRing().getNodeForKey(key);
                 if (responsibleNode == null) return "ERROR Ring empty";
 
-                if (responsibleNode.equals(localNode.getAddress())) {
-                    // Local write: Append to WAL, then write to Store
+                if (responsibleNode.equals(localNode.getNodeId())) {
+                    // Local write: WAL, Store, then replication to peers in the background
                     try {
-                        localNode.getWal().appendPut(key, val);
-                        localNode.getStore().put(key, val);
-                        // Replicate to peers in background
-                        localNode.getReplicator().replicatePut(key, val);
+                        localNode.put(key, val, true);
                         return "OK";
                     } catch (Exception e) {
                         return "ERROR Write failed: " + e.getMessage();
@@ -85,9 +81,7 @@ public class ClientHandler implements Runnable {
                 String key = keyVal[0];
                 String val = keyVal[1];
                 try {
-                    localNode.getWal().appendPut(key, val);
-                    localNode.getStore().put(key, val);
-                    localNode.getReplicator().replicatePut(key, val);
+                    localNode.put(key, val, true);
                     return "OK";
                 } catch (Exception e) {
                     return "ERROR Write failed: " + e.getMessage();
@@ -101,7 +95,7 @@ public class ClientHandler implements Runnable {
                 String responsibleNode = localNode.getRing().getNodeForKey(key);
                 if (responsibleNode == null) return "ERROR Ring empty";
 
-                if (responsibleNode.equals(localNode.getAddress())) {
+                if (responsibleNode.equals(localNode.getNodeId())) {
                     String val = localNode.getStore().get(key);
                     if (val == null) {
                         return "NOT_FOUND";
@@ -130,11 +124,9 @@ public class ClientHandler implements Runnable {
                 String responsibleNode = localNode.getRing().getNodeForKey(key);
                 if (responsibleNode == null) return "ERROR Ring empty";
 
-                if (responsibleNode.equals(localNode.getAddress())) {
+                if (responsibleNode.equals(localNode.getNodeId())) {
                     try {
-                        localNode.getWal().appendDelete(key);
-                        boolean deleted = localNode.getStore().delete(key);
-                        localNode.getReplicator().replicateDelete(key);
+                        boolean deleted = localNode.delete(key, true);
                         return deleted ? "OK" : "NOT_FOUND";
                     } catch (Exception e) {
                         return "ERROR Delete failed: " + e.getMessage();
@@ -149,9 +141,7 @@ public class ClientHandler implements Runnable {
                 if (tokens.length < 2) return "ERROR Usage: PROXY_DELETE key";
                 String key = tokens[1];
                 try {
-                    localNode.getWal().appendDelete(key);
-                    boolean deleted = localNode.getStore().delete(key);
-                    localNode.getReplicator().replicateDelete(key);
+                    boolean deleted = localNode.delete(key, true);
                     return deleted ? "OK" : "NOT_FOUND";
                 } catch (Exception e) {
                     return "ERROR Delete failed: " + e.getMessage();
@@ -167,8 +157,7 @@ public class ClientHandler implements Runnable {
                 String val = keyVal[1];
 
                 try {
-                    localNode.getWal().appendPut(key, val);
-                    localNode.getStore().put(key, val);
+                    localNode.put(key, val, false);
                     return "OK";
                 } catch (Exception e) {
                     return "ERROR Replication failed: " + e.getMessage();
@@ -180,8 +169,7 @@ public class ClientHandler implements Runnable {
                 String key = tokens[1];
 
                 try {
-                    localNode.getWal().appendDelete(key);
-                    localNode.getStore().delete(key);
+                    localNode.delete(key, false);
                     return "OK";
                 } catch (Exception e) {
                     return "ERROR Replication delete failed: " + e.getMessage();
@@ -205,9 +193,9 @@ public class ClientHandler implements Runnable {
         }
     }
 
-    private String forwardToNode(String targetAddress, String command) {
-        ConnectionPool pool = localNode.getConnectionPool(targetAddress);
-        if (pool == null) return "ERROR Connection pool not found for " + targetAddress;
+    private String forwardToNode(String targetNodeId, String command) {
+        ConnectionPool pool = localNode.getConnectionPool(targetNodeId);
+        if (pool == null) return "ERROR Connection pool not found for " + targetNodeId;
 
         PeerConnection conn = null;
         try {
@@ -223,7 +211,7 @@ public class ClientHandler implements Runnable {
             if (conn != null) {
                 pool.invalidateConnection(conn);
             }
-            return "ERROR Forward proxy failure to " + targetAddress + ": " + e.getMessage();
+            return "ERROR Forward proxy failure to " + targetNodeId + ": " + e.getMessage();
         }
     }
 }

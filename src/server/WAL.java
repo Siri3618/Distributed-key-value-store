@@ -1,133 +1,163 @@
 package server;
 
-import java.io.BufferedReader;
-import java.io.BufferedWriter;
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileOutputStream;
-import java.io.FileReader;
-import java.io.FileWriter;
+import java.io.FileInputStream;
 import java.io.IOException;
-import java.io.PrintWriter;
+import java.io.InputStream;
+import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
+import java.util.zip.CRC32;
 
 /**
- * Write-Ahead Log (WAL) provides durability and crash recovery guarantees.
- * 
- * Crash Recovery Mechanism:
- * 1. Before any PUT or DELETE operation is applied to the in-memory Store, it must first be serialized
- *    and appended to the WAL file on disk.
- * 2. If the server crashes, the volatile in-memory state (Store) is lost.
- * 3. On startup, the system reads the WAL file sequentially from the beginning, parsing each mutation 
- *    (replay) and applying it to the Store, thereby reconstructing the exact state prior to the crash.
- * 
- * Why WAL Ensures Durability:
- * - Appending sequentially to a log file is a low-latency operation (O(1) disk write) compared to random
- *   updates to disk-based structures (like B-Trees).
- * - By calling flush() and syncing the FileDescriptor to disk before returning "OK" to the client, 
- *   we guarantee the write is persistent even in the event of an abrupt power failure.
+ * Write-Ahead Log (WAL) provides crash recovery.
+ *
+ * Every PUT or DELETE is appended here before it is applied to the in-memory Store. On startup the log
+ * is replayed from the beginning to rebuild the Store.
+ *
+ * Record format, one per line:   crc32:PUT:base64(key):base64(value)   or   crc32:DELETE:base64(key)
+ * Records written by older versions have no crc32 field and are still readable.
+ *
+ * Recovery rules:
+ * - A last record with no newline is a "torn" write: the process died part-way through the append, so
+ *   the client was never told OK. It is cut off, otherwise the next append would be glued onto it.
+ * - A complete record that does not match its checksum means acknowledged data was damaged. Skipping it
+ *   would silently lose or resurrect a value, so startup fails with the position instead.
+ *
+ * Durability: a record is handed to the operating system before the client gets OK, so it survives a
+ * crash of this process. It is NOT fsynced, so a power failure or OS crash can lose recent writes.
  */
 public class WAL {
     private final File logFile;
-    private FileOutputStream fos;
-    private PrintWriter writer;
+    private final RandomAccessFile file;
+    private long length; // end of the last complete record
+    private boolean failed = false;
 
-    public WAL(String nodeId) throws IOException {
-        // Ensure wal directory exists
-        File walDir = new File("wal");
-        if (!walDir.exists()) {
-            walDir.mkdirs();
+    public WAL(File walDir, String nodeId) throws IOException {
+        if (!walDir.isDirectory() && !walDir.mkdirs()) {
+            throw new IOException("Cannot create WAL directory " + walDir);
         }
         this.logFile = new File(walDir, "node-" + nodeId + ".log");
-        initWriter();
+        this.file = new RandomAccessFile(logFile, "rw");
+        this.length = file.length();
     }
 
-    private void initWriter() throws IOException {
-        // Open file in append mode
-        this.fos = new FileOutputStream(logFile, true);
-        this.writer = new PrintWriter(fos, true);
+    public void appendPut(String key, String value) throws IOException {
+        append("PUT:" + encode(key) + ":" + encode(value));
     }
 
-    /**
-     * Appends a PUT operation to the log.
-     * Format: PUT:<base64_key>:<base64_value>
-     */
-    public synchronized void appendPut(String key, String value) throws IOException {
-        String encKey = Base64.getEncoder().encodeToString(key.getBytes(StandardCharsets.UTF_8));
-        String encVal = Base64.getEncoder().encodeToString(value.getBytes(StandardCharsets.UTF_8));
-        writer.println("PUT:" + encKey + ":" + encVal);
-        
-        // Ensure data is written to the OS file cache (extremely fast memory write).
-        writer.flush();
-        
-        // Note: calling fos.getFD().sync() forces a physical write to disk platter.
-        // Under heavy concurrent load, syncing to disk on every request saturates disk I/O,
-        // causing threads to block and trigger cascading timeouts.
-        // We bypass this for benchmarking performance (survives JVM crash, but not sudden power loss).
-        // fos.getFD().sync();
+    public void appendDelete(String key) throws IOException {
+        append("DELETE:" + encode(key));
     }
 
-    /**
-     * Appends a DELETE operation to the log.
-     * Format: DELETE:<base64_key>
-     */
-    public synchronized void appendDelete(String key) throws IOException {
-        String encKey = Base64.getEncoder().encodeToString(key.getBytes(StandardCharsets.UTF_8));
-        writer.println("DELETE:" + encKey);
-        
-        // Ensure data is written to the OS file cache.
-        writer.flush();
-        // fos.getFD().sync();
+    private synchronized void append(String body) throws IOException {
+        if (failed) {
+            throw new IOException("WAL is unusable after an earlier write failure");
+        }
+        byte[] record = (checksum(body) + ":" + body + "\n").getBytes(StandardCharsets.US_ASCII);
+        try {
+            file.seek(length);
+            file.write(record);
+            length += record.length;
+        } catch (IOException e) {
+            // e.g. disk full: remove the partial record so that later records stay readable
+            try {
+                file.setLength(length);
+            } catch (IOException e2) {
+                failed = true;
+                e.addSuppressed(e2);
+            }
+            throw e;
+        }
     }
 
     /**
-     * Replays the log from disk to rebuild the Store's in-memory state.
+     * Replays the log to rebuild the Store, and cuts off a torn last record.
+     * Must be called once, before the first append.
      */
     public synchronized void replay(Store store) throws IOException {
-        if (!logFile.exists()) {
-            return;
-        }
-        
-        // Temporarily close writer to avoid conflicts while reading
-        close();
+        long goodEnd = 0;
+        int replayedCount = 0;
 
-        try (BufferedReader reader = new BufferedReader(new FileReader(logFile))) {
-            String line;
-            int replayedCount = 0;
-            while ((line = reader.readLine()) != null) {
-                if (line.trim().isEmpty()) continue;
-                String[] parts = line.split(":");
-                if (parts.length < 2) continue;
-
-                String op = parts[0];
-                String rawKey = new String(Base64.getDecoder().decode(parts[1]), StandardCharsets.UTF_8);
-
-                if ("PUT".equals(op) && parts.length == 3) {
-                    String rawVal = new String(Base64.getDecoder().decode(parts[2]), StandardCharsets.UTF_8);
-                    store.put(rawKey, rawVal);
-                    replayedCount++;
-                } else if ("DELETE".equals(op)) {
-                    store.delete(rawKey);
+        try (InputStream in = new BufferedInputStream(new FileInputStream(logFile))) {
+            ByteArrayOutputStream line = new ByteArrayOutputStream();
+            int b;
+            while ((b = in.read()) != -1) {
+                if (b != '\n') {
+                    line.write(b);
+                    continue;
+                }
+                String record = line.toString(StandardCharsets.US_ASCII);
+                if (!record.isBlank()) {
+                    if (!apply(record.stripTrailing(), store)) {
+                        close();
+                        throw new IOException("Corrupt WAL record at byte " + goodEnd + " of " + logFile);
+                    }
                     replayedCount++;
                 }
+                goodEnd += line.size() + 1;
+                line.reset();
             }
-            System.out.println("[WAL] Replayed " + replayedCount + " mutations from " + logFile.getName());
-        } finally {
-            // Re-open the writer in append mode for future writes
-            initWriter();
         }
+
+        if (goodEnd < length) {
+            System.err.println("[WAL] Discarding incomplete last record (" + (length - goodEnd) + " bytes) from "
+                               + logFile.getName());
+            file.setLength(goodEnd);
+            length = goodEnd;
+        }
+        System.out.println("[WAL] Replayed " + replayedCount + " mutations from " + logFile.getName());
+    }
+
+    /** Applies one record to the store. Returns false if the record is damaged. */
+    private static boolean apply(String record, Store store) {
+        String body = record;
+        boolean oldFormat = record.startsWith("PUT:") || record.startsWith("DELETE:");
+        if (!oldFormat) {
+            int separator = record.indexOf(':');
+            if (separator < 0) return false;
+            body = record.substring(separator + 1);
+            if (!checksum(body).equals(record.substring(0, separator))) return false;
+        }
+
+        String[] parts = body.split(":", -1);
+        try {
+            if (parts[0].equals("PUT") && parts.length == 3) {
+                store.put(decode(parts[1]), decode(parts[2]));
+                return true;
+            }
+            if (parts[0].equals("DELETE") && parts.length == 2) {
+                store.delete(decode(parts[1]));
+                return true;
+            }
+        } catch (IllegalArgumentException e) {
+            // Not valid Base64
+        }
+        return false;
+    }
+
+    private static String checksum(String body) {
+        CRC32 crc = new CRC32();
+        crc.update(body.getBytes(StandardCharsets.US_ASCII));
+        return String.format("%08x", crc.getValue());
+    }
+
+    private static String encode(String text) {
+        return Base64.getEncoder().encodeToString(text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String decode(String base64) {
+        return new String(Base64.getDecoder().decode(base64), StandardCharsets.UTF_8);
     }
 
     public synchronized void close() {
-        if (writer != null) {
-            writer.close();
-        }
-        if (fos != null) {
-            try {
-                fos.close();
-            } catch (IOException e) {
-                // Ignore
-            }
+        failed = true; // no appends after close
+        try {
+            file.close();
+        } catch (IOException e) {
+            // Ignore
         }
     }
 }

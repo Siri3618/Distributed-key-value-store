@@ -4,6 +4,7 @@ import hashing.ConsistentHashRing;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.io.PrintWriter;
+import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.HashMap;
 import java.util.Map;
@@ -14,15 +15,17 @@ import java.util.concurrent.TimeUnit;
 /**
  * HeartbeatMonitor performs periodic health checks on peer nodes.
  * 
- * Simplified Leader/Coordinator Election:
+ * Coordinator label (informational only, the coordinator has no special duties):
  * - Raft/Paxos consensus is complex, requiring term counts, voting phases, log entry matching, and split-brain resolution.
  * - For a lightweight, simplified alternative, we use "lowest active node-id as coordinator".
  * - Every node maintains a list of peers and their active/inactive status.
  * - The active node with lexicographically lowest ID (e.g. "node-1" < "node-2") becomes the coordinator.
- * - This requires no voting phases, but assumes static knowledge of membership. It works perfectly for 
- *   simple cluster status reporting and partition recoveries in controlled clusters.
+ * - This requires no voting, but during a network partition each side picks its own coordinator, so it
+ *   must not be used for anything that needs a single leader.
  */
 public class HeartbeatMonitor {
+    private static final int PING_TIMEOUT_MS = 2000;
+
     private final String currentNodeId;
     private final Map<String, String> peers; // Map of NodeId -> "host:port" (e.g., "node-2" -> "localhost:8002")
     private final ConsistentHashRing ring;
@@ -70,7 +73,7 @@ public class HeartbeatMonitor {
                 if (!wasActive) {
                     System.out.println("[Heartbeat] Peer " + peerId + " recovered! Re-adding to ring.");
                     activeStatus.put(peerId, true);
-                    ring.addNode(address); // Re-add back to the hash ring
+                    ring.addNode(peerId); // Re-add back to the hash ring
                     statusChanged = true;
                 }
             } else {
@@ -79,7 +82,7 @@ public class HeartbeatMonitor {
                 if (newFailCount >= 3 && wasActive) {
                     System.err.println("[Heartbeat] Peer " + peerId + " missed 3 consecutive heartbeats! Marking DEAD.");
                     activeStatus.put(peerId, false);
-                    ring.removeNode(address); // Remove node from ring so keys remap to healthy nodes
+                    ring.removeNode(peerId); // Remove node from ring so keys remap to healthy nodes
                     statusChanged = true;
                 }
             }
@@ -104,11 +107,11 @@ public class HeartbeatMonitor {
         String host = hostPort[0];
         int port = Integer.parseInt(hostPort[1]);
 
-        try (Socket socket = new Socket(host, port);
-             PrintWriter out = new PrintWriter(socket.getOutputStream(), true);
-             BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream()))) {
-            
-            socket.setSoTimeout(5000); // 5-second timeout
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(host, port), PING_TIMEOUT_MS);
+            socket.setSoTimeout(PING_TIMEOUT_MS);
+            PrintWriter out = new PrintWriter(socket.getOutputStream(), true);
+            BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream()));
             out.println("PING");
             String response = in.readLine();
             return "PONG".equals(response);

@@ -4,3 +4,4 @@ wal/
 *.class
 .vscode/
 .idea/
+target/

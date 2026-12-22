@@ -1,12 +1,13 @@
+import bisect
 import socket
 import time
 import concurrent.futures
 import statistics
-import sys
 
 # Target cluster node address
 NODE_PORT = 8001
 ALL_PORTS = [8001, 8002, 8003]
+NODE_IDS = ["node-1", "node-2", "node-3"] # Must match the IDs the nodes were started with
 
 def send_cmd(port, command):
     """Sends a single TCP command to a node and returns the response."""
@@ -58,8 +59,9 @@ def close_socket():
         thread_local.socket = None
 
 def run_benchmark(num_requests, vnodes):
-    """Runs concurrent PUT requests and measures latencies."""
+    """Runs concurrent PUT requests. Returns (p50, p95, p99) of the successful ones, in ms."""
     latencies = []
+    failures = 0
     
     # Generate sequential keys and random-like values
     requests = [f"PUT key_{i} value_data_payload_for_key_{i}" for i in range(num_requests)]
@@ -69,31 +71,33 @@ def run_benchmark(num_requests, vnodes):
     start_time = time.perf_counter()
     
     def send_request(cmd):
+        ok = False
         req_start = time.perf_counter()
         try:
             s = get_socket(NODE_PORT)
             s.sendall((cmd + "\n").encode())
             response = s.recv(1024).decode().strip()
+            ok = response == "OK"
             if not response:
                 close_socket()
         except Exception as e:
             close_socket()
         req_end = time.perf_counter()
-        time.sleep(0.05) # 50ms breather
-        return req_end - req_start
+        time.sleep(0.05) # Think time: this caps the load at about 1000 req/s, it does not find the maximum
+        return ok, req_end - req_start
 
-    # Use 50 concurrent worker threads to simulate 500+ connection requests
+    # 50 concurrent clients, each with its own connection
     with concurrent.futures.ThreadPoolExecutor(max_workers=50) as executor:
         # Submit all tasks
         futures = [executor.submit(send_request, cmd) for cmd in requests]
         
         # Gather results
         for future in concurrent.futures.as_completed(futures):
-            try:
-                latency_sec = future.result()
+            ok, latency_sec = future.result()
+            if ok:
                 latencies.append(latency_sec * 1000.0) # Convert to milliseconds
-            except Exception as e:
-                print(f"Request failed: {e}")
+            else:
+                failures += 1
 
         # Clean up thread-local sockets
         cleanup_futures = [executor.submit(close_socket) for _ in range(50)]
@@ -107,94 +111,70 @@ def run_benchmark(num_requests, vnodes):
     p99 = calculate_percentile(latencies, 99)
     qps = len(latencies) / total_time
     
-    print(f"[Results] Finished in {total_time:.2f}s | Throughput: {qps:.1f} req/s")
+    print(f"[Results] Finished in {total_time:.2f}s | Throughput: {qps:.1f} req/s | Failed: {failures}")
     print(f"          P50 Latency: {p50:.2f} ms")
     print(f"          P95 Latency: {p95:.2f} ms")
     print(f"          P99 Latency: {p99:.2f} ms")
     
     return p50, p95, p99
 
-def estimate_key_distribution(vnodes, num_requests):
-    """
-    Simulates Consistent Hashing in Python to demonstrate key distribution balance.
-    Matches FNV-1a and % 360 ring logic.
-    """
-    def fnv1a_360(key):
-        fnv_prime = 16777619
-        hash_val = -2128831035
-        for char in key:
-            hash_val ^= ord(char)
-            hash_val *= fnv_prime
-        return abs(hash_val) % 360
+def ring_hash(key):
+    """Same hash as ConsistentHashRing.java: 64-bit FNV-1a plus the MurmurHash3 finalizer."""
+    mask = 0xFFFFFFFFFFFFFFFF
+    h = 0xCBF29CE484222325
+    for byte in key.encode():
+        h = ((h ^ byte) * 0x100000001B3) & mask
+    h ^= h >> 33
+    h = (h * 0xFF51AFD7ED558CCD) & mask
+    h ^= h >> 33
+    h = (h * 0xC4CEB9FE1A85EC53) & mask
+    h ^= h >> 33
+    return h - (1 << 64) if h >= (1 << 63) else h # signed, like a Java long
 
-    # Build the ring
+def estimate_key_distribution(vnodes, num_keys):
+    """Rebuilds the hash ring in Python to show how evenly keys are spread."""
     ring = {}
-    nodes = [f"127.0.0.1:{port}" for port in ALL_PORTS]
-    for node in nodes:
+    for node in NODE_IDS:
         for i in range(vnodes):
-            h = fnv1a_360(f"{node}#{i}")
-            ring[h] = node
+            ring.setdefault(ring_hash(f"{node}#{i}"), node)
+    positions = sorted(ring)
 
-    sorted_keys = sorted(ring.keys())
-    if not sorted_keys:
-        return {}
-
-    def get_node(key):
-        h = fnv1a_360(key)
-        # Find ceiling key
-        for slot in sorted_keys:
-            if slot >= h:
-                return ring[slot]
-        return ring[sorted_keys[0]]
-
-    # Map keys
-    distribution = {node: 0 for node in nodes}
-    for i in range(num_requests):
-        node = get_node(f"key_{i}")
-        distribution[node] += 1
-
+    distribution = {node: 0 for node in NODE_IDS}
+    for i in range(num_keys):
+        index = bisect.bisect_left(positions, ring_hash(f"key_{i}")) % len(positions)
+        distribution[ring[positions[index]]] += 1
     return distribution
 
 def main():
-    print("====================================================")
-    # Target requests
-    requests_counts = [1000, 5000]
-    
-    # We run for 10 vnodes vs 150 vnodes
+    num_requests = 5000
+    rounds = 3
     vnodes_runs = [10, 150]
-    
-    results = {}
-    
+
     for vnodes in vnodes_runs:
-        configure_cluster(vnodes)
-        
-        # Get and display distribution estimate
-        dist = estimate_key_distribution(vnodes, 1000)
-        print(f"[Stats] Key Distribution Estimate (for 1000 keys):")
-        for node, count in dist.items():
-            percentage = (count / 1000) * 100
-            print(f"  Node {node} -> {count} keys ({percentage:.1f}%)")
-            
-        results[vnodes] = {}
-        for count in requests_counts:
-            # Let the cluster stabilize/flush files slightly
-            time.sleep(1)
-            p50, p95, p99 = run_benchmark(num_requests=count, vnodes=vnodes)
-            results[vnodes][count] = (p50, p95, p99)
+        dist = estimate_key_distribution(vnodes, num_requests)
+        shares = ", ".join(f"{node} {count / num_requests * 100:.1f}%" for node, count in dist.items())
+        print(f"[Stats] Key share with {vnodes} virtual nodes: {shares}")
+
+    # The first requests hit a cold JVM and are much slower. Measuring them would make whichever
+    # configuration runs first look bad, so warm up first and alternate the order between rounds.
+    print("\n[Warm-up] Results of this run are discarded")
+    run_benchmark(num_requests, vnodes_runs[0])
+
+    results = {vnodes: [] for vnodes in vnodes_runs}
+    for round_number in range(rounds):
+        order = vnodes_runs if round_number % 2 == 0 else vnodes_runs[::-1]
+        for vnodes in order:
+            configure_cluster(vnodes)
+            time.sleep(1) # Let replication from the previous run finish
+            results[vnodes].append(run_benchmark(num_requests, vnodes))
 
     print("\n====================================================")
-    print("                BENCHMARK COMPARISON                ")
+    print(f"  LATENCY IN MS: median of {rounds} rounds (min - max)")
     print("====================================================")
-    for count in requests_counts:
-        p99_10 = results[10][count][2]
-        p99_150 = results[150][count][2]
-        reduction = ((p99_10 - p99_150) / p99_10) * 100 if p99_10 > 0 else 0
-        
-        print(f"Requests: {count}")
-        print(f"  10  Virtual Nodes P99: {p99_10:.2f} ms")
-        print(f"  150 Virtual Nodes P99: {p99_150:.2f} ms")
-        print(f"  Tail Latency (P99) Reduction: {reduction:.1f}%")
-        print("-" * 30)
+    for vnodes in vnodes_runs:
+        print(f"{vnodes} virtual nodes")
+        for name, values in zip(("P50", "P95", "P99"), zip(*results[vnodes])):
+            print(f"  {name}: {statistics.median(values):.2f} ({min(values):.2f} - {max(values):.2f})")
 
 if __name__ == "__main__":
     main()
