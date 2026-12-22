@@ -17,8 +17,11 @@ import java.util.zip.CRC32;
  * Every PUT or DELETE is appended here before it is applied to the in-memory Store. On startup the log
  * is replayed from the beginning to rebuild the Store.
  *
- * Record format, one per line:   crc32:PUT:base64(key):base64(value)   or   crc32:DELETE:base64(key)
- * Records written by older versions have no crc32 field and are still readable.
+ * Record format, one per line, where key, value and nodeId are Base64:
+ *   crc32:PUT:timestamp:nodeId:key:value
+ *   crc32:DELETE:timestamp:nodeId:key
+ * Logs from older versions of this project, without timestamps or crc32, are still readable. Their records
+ * get their line number as timestamp, so later lines win among them and any new write beats them.
  *
  * Recovery rules:
  * - A last record with no newline is a "torn" write: the process died part-way through the append, so
@@ -44,12 +47,9 @@ public class WAL {
         this.length = file.length();
     }
 
-    public void appendPut(String key, String value) throws IOException {
-        append("PUT:" + encode(key) + ":" + encode(value));
-    }
-
-    public void appendDelete(String key) throws IOException {
-        append("DELETE:" + encode(key));
+    public void append(String key, VersionedValue value) throws IOException {
+        String version = value.timestamp() + ":" + encode(value.nodeId()) + ":" + encode(key);
+        append(value.isDeleted() ? "DELETE:" + version : "PUT:" + version + ":" + encode(value.value()));
     }
 
     private synchronized void append(String body) throws IOException {
@@ -91,7 +91,7 @@ public class WAL {
                 }
                 String record = line.toString(StandardCharsets.US_ASCII);
                 if (!record.isBlank()) {
-                    if (!apply(record.stripTrailing(), store)) {
+                    if (!apply(record.stripTrailing(), replayedCount + 1, store)) {
                         close();
                         throw new IOException("Corrupt WAL record at byte " + goodEnd + " of " + logFile);
                     }
@@ -112,7 +112,7 @@ public class WAL {
     }
 
     /** Applies one record to the store. Returns false if the record is damaged. */
-    private static boolean apply(String record, Store store) {
+    private static boolean apply(String record, int lineNumber, Store store) {
         String body = record;
         boolean oldFormat = record.startsWith("PUT:") || record.startsWith("DELETE:");
         if (!oldFormat) {
@@ -124,16 +124,24 @@ public class WAL {
 
         String[] parts = body.split(":", -1);
         try {
-            if (parts[0].equals("PUT") && parts.length == 3) {
-                store.put(decode(parts[1]), decode(parts[2]));
+            if (parts[0].equals("PUT") && parts.length == 5) {
+                store.apply(decode(parts[3]), new VersionedValue(Long.parseLong(parts[1]), decode(parts[2]), decode(parts[4])));
                 return true;
             }
-            if (parts[0].equals("DELETE") && parts.length == 2) {
-                store.delete(decode(parts[1]));
+            if (parts[0].equals("DELETE") && parts.length == 4) {
+                store.apply(decode(parts[3]), new VersionedValue(Long.parseLong(parts[1]), decode(parts[2]), null));
+                return true;
+            }
+            if (parts[0].equals("PUT") && parts.length == 3) { // older version
+                store.apply(decode(parts[1]), new VersionedValue(lineNumber, "", decode(parts[2])));
+                return true;
+            }
+            if (parts[0].equals("DELETE") && parts.length == 2) { // older version
+                store.apply(decode(parts[1]), new VersionedValue(lineNumber, "", null));
                 return true;
             }
         } catch (IllegalArgumentException e) {
-            // Not valid Base64
+            // Not a valid number or not valid Base64
         }
         return false;
     }

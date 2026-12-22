@@ -1,11 +1,12 @@
 package hashing;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
@@ -28,11 +29,15 @@ class ConsistentHashRingTest {
         return ring;
     }
 
+    private static String owner(ConsistentHashRing ring, String key) {
+        return ring.getNodesForKey(key, 1).get(0);
+    }
+
     /** Fraction of keys that have a different owner in the two rings. */
     private static double difference(ConsistentHashRing a, ConsistentHashRing b) {
         int different = 0;
         for (int i = 0; i < KEYS; i++) {
-            if (!a.getNodeForKey("key_" + i).equals(b.getNodeForKey("key_" + i))) {
+            if (!owner(a, "key_" + i).equals(owner(b, "key_" + i))) {
                 different++;
             }
         }
@@ -46,32 +51,11 @@ class ConsistentHashRingTest {
     }
 
     @Test
-    void ownershipIsRestoredAfterANodeLeavesAndRejoins() {
-        ConsistentHashRing ring = ringOfSize(3);
-        ring.removeNode("node-1");
-        ring.addNode("node-1");
-        assertEquals(0.0, difference(ringOfSize(3), ring));
-    }
-
-    @Test
-    void removingANodeOnlyMovesThatNodesKeys() {
-        ConsistentHashRing before = ringOfSize(3);
-        ConsistentHashRing after = ringOfSize(3);
-        after.removeNode("node-2");
-        for (int i = 0; i < KEYS; i++) {
-            String oldOwner = before.getNodeForKey("key_" + i);
-            if (!oldOwner.equals("node-2")) {
-                assertEquals(oldOwner, after.getNodeForKey("key_" + i));
-            }
-        }
-    }
-
-    @Test
     void keysAreSpreadEvenly() {
         ConsistentHashRing ring = ringOfSize(3);
         Map<String, Integer> counts = new HashMap<>();
         for (int i = 0; i < KEYS; i++) {
-            counts.merge(ring.getNodeForKey("key_" + i), 1, Integer::sum);
+            counts.merge(owner(ring, "key_" + i), 1, Integer::sum);
         }
         for (Map.Entry<String, Integer> entry : counts.entrySet()) {
             double share = (double) entry.getValue() / KEYS;
@@ -90,25 +74,35 @@ class ConsistentHashRingTest {
     }
 
     @Test
-    void changingVirtualNodesKeepsMembership() {
-        ConsistentHashRing ring = ringOfSize(3);
-        ring.removeNode("node-3");
-        ring.setVirtualNodes(10);
-        assertEquals(20, ring.getRingSize());
-        assertEquals(0.0, difference(ring(10, "node-1", "node-2"), ring));
+    void addingANodeOnlyMovesKeysToTheNewNode() {
+        ConsistentHashRing before = ringOfSize(3);
+        ConsistentHashRing after = ringOfSize(4);
+        for (int i = 0; i < KEYS; i++) {
+            String newOwner = owner(after, "key_" + i);
+            if (!newOwner.equals("node-4")) {
+                assertEquals(owner(before, "key_" + i), newOwner);
+            }
+        }
     }
 
     @Test
-    void rejectsInvalidVirtualNodeCounts() {
-        ConsistentHashRing ring = ringOfSize(1);
-        assertThrows(IllegalArgumentException.class, () -> ring.setVirtualNodes(0));
-        assertThrows(IllegalArgumentException.class, () -> ring.setVirtualNodes(-5));
-        assertThrows(IllegalArgumentException.class, () -> ring.setVirtualNodes(Integer.MAX_VALUE));
-        assertEquals(150, ring.getRingSize());
+    void replicasAreDifferentNodesStartingWithTheOwner() {
+        ConsistentHashRing ring = ringOfSize(5);
+        for (int i = 0; i < 1000; i++) {
+            List<String> replicas = ring.getNodesForKey("key_" + i, 3);
+            assertEquals(3, new HashSet<>(replicas).size());
+            assertEquals(owner(ring, "key_" + i), replicas.get(0));
+        }
     }
 
     @Test
-    void emptyRingHasNoOwner() {
-        assertNull(new ConsistentHashRing(10).getNodeForKey("key"));
+    void returnsFewerReplicasIfThereAreNotEnoughNodes() {
+        assertEquals(2, ringOfSize(2).getNodesForKey("key", 3).size());
+        assertEquals(List.of(), new ConsistentHashRing(10).getNodesForKey("key", 3));
+    }
+
+    @Test
+    void rejectsInvalidVirtualNodeCount() {
+        assertThrows(IllegalArgumentException.class, () -> new ConsistentHashRing(0));
     }
 }

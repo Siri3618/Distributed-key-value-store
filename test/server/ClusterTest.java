@@ -51,26 +51,32 @@ class ClusterTest {
             socket.close();
         }
         for (int i = 0; i < size; i++) {
-            Map<String, String> peers = new HashMap<>();
-            for (int j = 0; j < size; j++) {
-                // The nodes know each other under different names for the same machine
-                String host = (i + j) % 2 == 0 ? "localhost" : "127.0.0.1";
-                if (j != i) peers.put("node-" + (j + 1), host + ":" + ports[j]);
+            nodes.add(startNode(i));
+        }
+    }
+
+    private KVNode startNode(int index) throws Exception {
+        Map<String, String> peers = new HashMap<>();
+        for (int j = 0; j < ports.length; j++) {
+            // The nodes know each other under different names for the same machine
+            String host = (index + j) % 2 == 0 ? "localhost" : "127.0.0.1";
+            if (j != index) peers.put("node-" + (j + 1), host + ":" + ports[j]);
+        }
+        QuorumConfig quorum = QuorumConfig.majority(Math.min(3, ports.length));
+        KVNode node = new KVNode("node-" + (index + 1), ports[index], peers, quorum, walDir);
+        Thread.ofPlatform().daemon().start(node::start);
+        waitFor("node-" + (index + 1), 10_000, () -> {
+            try (Connection c = new Connection(ports[index])) {
+                return c.send("PING").equals("PONG");
+            } catch (IOException e) {
+                return false;
             }
-            KVNode node = new KVNode("node-" + (i + 1), ports[i], peers, walDir);
-            nodes.add(node);
-            Thread.ofPlatform().daemon().start(node::start);
-        }
-        for (int i = 0; i < size; i++) {
-            int port = ports[i];
-            waitFor("node on port " + port, 10_000, () -> {
-                try (Connection c = new Connection(port)) {
-                    return c.send("PING").equals("PONG");
-                } catch (IOException e) {
-                    return false;
-                }
-            });
-        }
+        });
+        return node;
+    }
+
+    private void restartNode(int index) throws Exception {
+        nodes.set(index, startNode(index));
     }
 
     private interface Condition {
@@ -144,10 +150,10 @@ class ClusterTest {
             }
         }
         waitFor("replicas to converge", 10_000, () -> {
-            Map<String, String> first = nodes.get(0).getStore().getRawData();
+            Map<String, VersionedValue> first = nodes.get(0).getStore().snapshot();
             return first.size() == keys
-                && first.equals(nodes.get(1).getStore().getRawData())
-                && first.equals(nodes.get(2).getStore().getRawData());
+                && first.equals(nodes.get(1).getStore().snapshot())
+                && first.equals(nodes.get(2).getStore().snapshot());
         });
     }
 
@@ -173,30 +179,8 @@ class ClusterTest {
     }
 
     @Test
-    void deadNodeLeavesTheRingEvenAfterRingWasReconfigured() throws Exception {
-        startCluster(3);
-        try (Connection c = new Connection(ports[0])) {
-            assertEquals("OK", c.send("CONFIG_RING 20"));
-            nodes.get(2).stop();
-            waitFor("node-3 to be removed from the ring", 40_000, () -> nodes.get(0).getRing().getRingSize() == 40);
-            for (int i = 0; i < 50; i++) {
-                assertEquals("OK", c.send("PUT k" + i + " v"));
-            }
-        }
-    }
-
-    @Test
-    void invalidRingSizeIsRejected() throws Exception {
-        startCluster(1);
-        try (Connection c = new Connection(ports[0])) {
-            assertTrue(c.send("CONFIG_RING 0").startsWith("ERROR"));
-            assertEquals("OK", c.send("PUT k v"));
-        }
-    }
-
-    @Test
     void restartReproducesTheLastValueOfContendedKeys() throws Exception {
-        KVNode node = new KVNode("node-1", 0, Map.of(), walDir);
+        KVNode node = new KVNode("node-1", 0, Map.of(), QuorumConfig.majority(1), walDir);
         int threads = 4;
         int keys = 20_000;
         AtomicInteger arrived = new AtomicInteger();
@@ -212,7 +196,7 @@ class ClusterTest {
                         while (arrived.get() < (i + 1) * threads) {
                             Thread.yield();
                         }
-                        node.put("k" + i, value, false);
+                        node.applyWrite("k" + i, node.newVersion(value));
                     }
                     return null;
                 }));
@@ -221,11 +205,134 @@ class ClusterTest {
                 result.get();
             }
         }
-        Map<String, String> beforeRestart = Map.copyOf(node.getStore().getRawData());
+        Map<String, VersionedValue> beforeRestart = node.getStore().snapshot();
         node.stop();
 
-        KVNode restarted = new KVNode("node-1", 0, Map.of(), walDir);
+        KVNode restarted = new KVNode("node-1", 0, Map.of(), QuorumConfig.majority(1), walDir);
         nodes.add(restarted);
-        assertEquals(beforeRestart, restarted.getStore().getRawData());
+        assertEquals(beforeRestart, restarted.getStore().snapshot());
+    }
+
+    private static String valueOn(KVNode node, String key) {
+        VersionedValue stored = node.getStore().get(key);
+        return stored == null ? null : stored.value();
+    }
+
+    @Test
+    void eachKeyIsStoredOnExactlyThreeOfFiveNodes() throws Exception {
+        startCluster(5);
+        int keys = 300;
+        try (Connection c = new Connection(ports[0])) {
+            for (int i = 0; i < keys; i++) {
+                assertEquals("OK", c.send("PUT k" + i + " v"));
+            }
+            for (int i = 0; i < keys; i++) {
+                assertEquals("VALUE v", c.send("GET k" + i));
+            }
+        }
+        for (int i = 0; i < keys; i++) {
+            String key = "k" + i;
+            waitFor(key + " on 3 nodes", 5000, () -> nodes.stream().filter(n -> valueOn(n, key) != null).count() == 3);
+        }
+        for (KVNode node : nodes) {
+            int stored = node.getStore().snapshot().size();
+            assertTrue(stored < keys * 0.8, node.getNodeId() + " stores " + stored + " of " + keys + " keys");
+        }
+    }
+
+    @Test
+    void noRequestFailsWhenOneReplicaDies() throws Exception {
+        startCluster(3);
+        nodes.get(2).stop();
+        // Starts right away, long before heartbeats notice the failure
+        try (Connection a = new Connection(ports[0]); Connection b = new Connection(ports[1])) {
+            for (int i = 0; i < 100; i++) {
+                assertEquals("OK", a.send("PUT k" + i + " v" + i));
+                assertEquals("VALUE v" + i, b.send("GET k" + i));
+            }
+        }
+    }
+
+    @Test
+    void requestsFailInsteadOfGuessingWhenTheQuorumIsLost() throws Exception {
+        startCluster(3);
+        try (Connection c = new Connection(ports[0])) {
+            assertEquals("OK", c.send("PUT k v"));
+            nodes.get(1).stop();
+            nodes.get(2).stop();
+            assertEquals("ERROR Read quorum not reached: 1 of 2 required replicas answered", c.send("GET k"));
+            assertEquals("ERROR Write quorum not reached: 1 of 2 required replicas answered", c.send("PUT k v2"));
+        }
+    }
+
+    @Test
+    void hintedHandoffDeliversMissedWritesAndDeletes() throws Exception {
+        startCluster(3);
+        try (Connection c = new Connection(ports[0])) {
+            assertEquals("OK", c.send("PUT deleted old"));
+            waitFor("replication", 5000, () -> valueOn(nodes.get(2), "deleted") != null);
+            nodes.get(2).stop();
+
+            assertEquals("OK", c.send("DELETE deleted"));
+            for (int i = 0; i < 100; i++) {
+                assertEquals("OK", c.send("PUT k" + i + " v" + i));
+            }
+        }
+        waitFor("hints to be stored", 10_000, () -> nodes.get(0).getHandoff().pendingFor("node-3") == 101);
+        restartNode(2);
+
+        // Look at node-3's own copy, without reading through the cluster, so that read repair cannot help
+        KVNode restarted = nodes.get(2);
+        waitFor("missed writes to arrive", 15_000, () -> {
+            for (int i = 0; i < 100; i++) {
+                if (!("v" + i).equals(valueOn(restarted, "k" + i))) return false;
+            }
+            return restarted.getStore().get("deleted").isDeleted();
+        });
+        waitFor("hints to be removed", 5000, () -> nodes.get(0).getHandoff().pendingFor("node-3") == 0);
+    }
+
+    @Test
+    void readsReturnTheNewestVersionAndRepairStaleReplicas() throws Exception {
+        startCluster(3);
+        int keys = 50;
+        KVNode stale = nodes.get(2);
+        for (int i = 0; i < keys; i++) {
+            VersionedValue old = nodes.get(0).newVersion("old");
+            VersionedValue current = nodes.get(0).newVersion("current");
+            nodes.get(0).applyWrite("k" + i, current);
+            nodes.get(1).applyWrite("k" + i, current);
+            stale.applyWrite("k" + i, old);
+        }
+        // Read through the stale node itself: its own copy usually answers first
+        try (Connection c = new Connection(ports[2])) {
+            for (int i = 0; i < keys; i++) {
+                assertEquals("VALUE current", c.send("GET k" + i));
+            }
+        }
+        waitFor("read repair", 5000, () -> {
+            for (int i = 0; i < keys; i++) {
+                if (!"current".equals(valueOn(stale, "k" + i))) return false;
+            }
+            return true;
+        });
+    }
+
+    @Test
+    void laterWriteWinsEvenIfItsNodesClockIsBehind() throws Exception {
+        startCluster(3);
+        long hour = 3_600_000_000L; // in microseconds
+        long now = System.currentTimeMillis() * 1000;
+        try (Connection c = new Connection(ports[0])) {
+            for (int i = 1; i <= 50; i++) {
+                // Acknowledged by node-2 and node-3, stamped by a clock that is i hours ahead of node-1
+                VersionedValue earlier = new VersionedValue(now + i * hour, "node-2", "earlier");
+                nodes.get(1).applyWrite("k" + i, earlier);
+                nodes.get(2).applyWrite("k" + i, earlier);
+
+                assertEquals("OK", c.send("PUT k" + i + " later"));
+                assertEquals("VALUE later", c.send("GET k" + i));
+            }
+        }
     }
 }

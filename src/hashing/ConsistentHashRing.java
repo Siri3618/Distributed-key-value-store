@@ -1,7 +1,11 @@
 package hashing;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 
@@ -14,20 +18,20 @@ import java.util.TreeSet;
  *    share of keys each node owns.
  * 3. Determinism: every server builds its own ring, so they only agree on who owns a key if the ring
  *    depends on nothing but the member names and the vnode count. The ring is therefore rebuilt from
- *    the sorted member set on every change, never edited in place. Join order and past failures
- *    cannot influence it, even if two vnodes hash to the same position.
+ *    the sorted member set on every change, never edited in place. Join order cannot influence it,
+ *    even if two vnodes hash to the same position.
  *
  * Lookups read an immutable snapshot without locking. Membership changes are rare and synchronized.
  */
 public class ConsistentHashRing {
-    public static final int MAX_VIRTUAL_NODES = 10_000;
-
     private final TreeSet<String> members = new TreeSet<>();
-    private int virtualNodes;
+    private final int virtualNodes;
     private volatile TreeMap<Long, String> ring = new TreeMap<>(); // never modified once published
 
     public ConsistentHashRing(int virtualNodes) {
-        checkVirtualNodes(virtualNodes);
+        if (virtualNodes < 1) {
+            throw new IllegalArgumentException("virtual nodes must be at least 1");
+        }
         this.virtualNodes = virtualNodes;
     }
 
@@ -58,24 +62,6 @@ public class ConsistentHashRing {
         }
     }
 
-    /**
-     * Removes a physical node (and all its virtual nodes) from the hash ring.
-     */
-    public synchronized void removeNode(String node) {
-        if (members.remove(node)) {
-            rebuild();
-        }
-    }
-
-    /**
-     * Changes the number of virtual nodes per physical node, keeping the current members.
-     */
-    public synchronized void setVirtualNodes(int virtualNodes) {
-        checkVirtualNodes(virtualNodes);
-        this.virtualNodes = virtualNodes;
-        rebuild();
-    }
-
     private void rebuild() {
         TreeMap<Long, String> next = new TreeMap<>();
         for (String node : members) {
@@ -86,26 +72,23 @@ public class ConsistentHashRing {
         ring = next;
     }
 
-    private static void checkVirtualNodes(int virtualNodes) {
-        if (virtualNodes < 1 || virtualNodes > MAX_VIRTUAL_NODES) {
-            throw new IllegalArgumentException("virtual nodes must be between 1 and " + MAX_VIRTUAL_NODES);
-        }
-    }
-
     /**
-     * Determines which physical node is responsible for a given key: the first one at or after the
-     * key's position, wrapping around at the end. Returns null if the ring is empty.
+     * Returns the nodes that store a key: the first `count` different nodes at or after the key's position,
+     * wrapping around at the end. Returns fewer if the ring has fewer nodes.
      */
-    public String getNodeForKey(String key) {
+    public List<String> getNodesForKey(String key, int count) {
         TreeMap<Long, String> snapshot = ring;
-        if (snapshot.isEmpty()) {
-            return null;
-        }
-        Map.Entry<Long, String> owner = snapshot.ceilingEntry(hash(key));
-        return owner != null ? owner.getValue() : snapshot.firstEntry().getValue();
+        Set<String> nodes = new LinkedHashSet<>();
+        long position = hash(key);
+        collect(snapshot.tailMap(position, true), count, nodes);
+        collect(snapshot.headMap(position, false), count, nodes);
+        return new ArrayList<>(nodes);
     }
 
-    public int getRingSize() {
-        return ring.size();
+    private static void collect(Map<Long, String> range, int count, Set<String> nodes) {
+        for (String node : range.values()) {
+            if (nodes.size() == count) return;
+            nodes.add(node); // no effect if another virtual node of the same node was already found
+        }
     }
 }
