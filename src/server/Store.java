@@ -1,44 +1,29 @@
 package server;
 
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Store is the in-memory engine storing key-value pairs.
- * 
- * Why ConcurrentHashMap is required:
- * 1. Thread Safety under Concurrency: Standard java.util.HashMap is not thread-safe. Concurrent writes 
- *    can cause internal structure corruption (e.g., circular linked lists, leading to infinite loops or 
- *    CPU spikes) and lost updates.
- * 2. High Throughput vs. synchronizedMap: Synchronized wrappers (Collections.synchronizedMap) lock the 
- *    entire map for every operation. This serializes all reads and writes, creating a severe bottleneck.
- * 3. Lock Striping & CAS: ConcurrentHashMap uses bucket-level locks and lock-free Read/Write operations 
- *    via Compare-And-Swap (CAS) instructions. This allows hundreds of threads to read and write to different
- *    partitions of the map concurrently without blocking.
+ * Store is the in-memory engine holding the newest known version of each key, including tombstones.
+ *
+ * ConcurrentHashMap.merge compares and replaces a key atomically, without locking the whole map. Since the
+ * higher version always wins, applying the same writes in any order, or more than once, gives the same
+ * result. That is why log replay, retries, hints and read repair can all use this one method safely.
  */
 public class Store {
-    private final ConcurrentHashMap<String, String> db = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, VersionedValue> db = new ConcurrentHashMap<>();
 
-    public void put(String key, String value) {
-        db.put(key, value);
+    /** Stores the value unless a newer version is present. Returns the version that is now stored. */
+    public VersionedValue apply(String key, VersionedValue value) {
+        return db.merge(key, value, VersionedValue::newest);
     }
 
-    public String get(String key) {
+    /** Returns the stored version, which may be a tombstone, or null if the key was never written. */
+    public VersionedValue get(String key) {
         return db.get(key);
     }
 
-    public boolean delete(String key) {
-        return db.remove(key) != null;
-    }
-
-    public void clear() {
-        db.clear();
-    }
-
-    public int size() {
-        return db.size();
-    }
-
-    public ConcurrentHashMap<String, String> getRawData() {
-        return db;
+    public Map<String, VersionedValue> snapshot() {
+        return Map.copyOf(db);
     }
 }

@@ -1,46 +1,41 @@
 package health;
 
-import hashing.ConsistentHashRing;
 import java.io.BufferedReader;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintWriter;
+import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 /**
- * HeartbeatMonitor performs periodic health checks on peer nodes.
- * 
- * Simplified Leader/Coordinator Election:
- * - Raft/Paxos consensus is complex, requiring term counts, voting phases, log entry matching, and split-brain resolution.
- * - For a lightweight, simplified alternative, we use "lowest active node-id as coordinator".
- * - Every node maintains a list of peers and their active/inactive status.
- * - The active node with lexicographically lowest ID (e.g. "node-1" < "node-2") becomes the coordinator.
- * - This requires no voting phases, but assumes static knowledge of membership. It works perfectly for 
- *   simple cluster status reporting and partition recoveries in controlled clusters.
+ * HeartbeatMonitor pings every peer every 3 seconds and marks it dead after 3 missed pings in a row.
+ *
+ * The result is only a hint: requests skip dead peers unless they need them to reach a quorum, and hinted
+ * handoff waits until a peer is back. Correctness never depends on it, because a slow or partitioned peer can look dead while it is
+ * running, and nodes can disagree about who is alive. Only the quorums decide whether a request succeeds.
+ *
+ * For the same reason a dead peer keeps its place on the hash ring. It still owns its data, and handing
+ * its keys to a node that does not have them would make them unreadable.
  */
 public class HeartbeatMonitor {
-    private final String currentNodeId;
+    private static final int PING_INTERVAL_SECONDS = 3;
+    private static final int PING_TIMEOUT_MS = 2000;
+    private static final int MISSED_PINGS_UNTIL_DEAD = 3;
+
     private final Map<String, String> peers; // Map of NodeId -> "host:port" (e.g., "node-2" -> "localhost:8002")
-    private final ConsistentHashRing ring;
-    private final Map<String, Integer> failureCount = new HashMap<>();
-    private final Map<String, Boolean> activeStatus = new HashMap<>();
+    private final Map<String, Integer> failureCount = new HashMap<>(); // only used by the scheduler thread
+    private final Set<String> deadPeers = ConcurrentHashMap.newKeySet();
     private final ScheduledExecutorService scheduler;
-    private String currentCoordinatorId = "";
 
-    public HeartbeatMonitor(String currentNodeId, Map<String, String> peers, ConsistentHashRing ring) {
-        this.currentNodeId = currentNodeId;
+    public HeartbeatMonitor(String currentNodeId, Map<String, String> peers) {
         this.peers = peers;
-        this.ring = ring;
-
-        for (String peerId : peers.keySet()) {
-            failureCount.put(peerId, 0);
-            activeStatus.put(peerId, true); // Initially assume peers are healthy
-        }
-        
         this.scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "HeartbeatMonitor-" + currentNodeId);
             t.setDaemon(true);
@@ -49,93 +44,46 @@ public class HeartbeatMonitor {
     }
 
     public void start() {
-        scheduler.scheduleAtFixedRate(this::checkPeers, 0, 3, TimeUnit.SECONDS);
+        scheduler.scheduleAtFixedRate(this::checkPeers, 0, PING_INTERVAL_SECONDS, TimeUnit.SECONDS);
     }
 
     public void shutdown() {
         scheduler.shutdown();
     }
 
-    private synchronized void checkPeers() {
-        boolean statusChanged = false;
+    /** Peers count as alive until they have missed enough pings. */
+    public boolean isAlive(String peerId) {
+        return !deadPeers.contains(peerId);
+    }
 
-        for (Map.Entry<String, String> entry : peers.entrySet()) {
-            String peerId = entry.getKey();
-            String address = entry.getValue();
-            boolean wasActive = activeStatus.getOrDefault(peerId, true);
-            boolean currentlyHealthy = sendPing(address);
-
-            if (currentlyHealthy) {
+    private void checkPeers() {
+        for (Map.Entry<String, String> peer : peers.entrySet()) {
+            String peerId = peer.getKey();
+            if (sendPing(peer.getValue())) {
                 failureCount.put(peerId, 0);
-                if (!wasActive) {
-                    System.out.println("[Heartbeat] Peer " + peerId + " recovered! Re-adding to ring.");
-                    activeStatus.put(peerId, true);
-                    ring.addNode(address); // Re-add back to the hash ring
-                    statusChanged = true;
+                if (deadPeers.remove(peerId)) {
+                    System.out.println("[Heartbeat] Peer " + peerId + " recovered.");
                 }
             } else {
-                int newFailCount = failureCount.get(peerId) + 1;
-                failureCount.put(peerId, newFailCount);
-                if (newFailCount >= 3 && wasActive) {
-                    System.err.println("[Heartbeat] Peer " + peerId + " missed 3 consecutive heartbeats! Marking DEAD.");
-                    activeStatus.put(peerId, false);
-                    ring.removeNode(address); // Remove node from ring so keys remap to healthy nodes
-                    statusChanged = true;
+                int missed = failureCount.merge(peerId, 1, Integer::sum);
+                if (missed >= MISSED_PINGS_UNTIL_DEAD && deadPeers.add(peerId)) {
+                    System.err.println("[Heartbeat] Peer " + peerId + " missed " + missed + " heartbeats in a row. Marking DEAD.");
                 }
-            }
-        }
-
-        // Re-evaluate leader/coordinator election
-        String newCoordinator = determineCoordinator();
-        if (!newCoordinator.equals(currentCoordinatorId) || statusChanged) {
-            currentCoordinatorId = newCoordinator;
-            if (currentNodeId.equals(currentCoordinatorId)) {
-                System.out.println("[Heartbeat] I (" + currentNodeId + ") am the cluster COORDINATOR.");
-            } else {
-                System.out.println("[Heartbeat] Current cluster coordinator is: " + currentCoordinatorId);
             }
         }
     }
 
     private boolean sendPing(String address) {
         String[] hostPort = address.split(":");
-        if (hostPort.length != 2) return false;
-        
-        String host = hostPort[0];
-        int port = Integer.parseInt(hostPort[1]);
-
-        try (Socket socket = new Socket(host, port);
-             PrintWriter out = new PrintWriter(socket.getOutputStream(), true);
-             BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream()))) {
-            
-            socket.setSoTimeout(5000); // 5-second timeout
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress(hostPort[0], Integer.parseInt(hostPort[1])), PING_TIMEOUT_MS);
+            socket.setSoTimeout(PING_TIMEOUT_MS);
+            PrintWriter out = new PrintWriter(socket.getOutputStream(), true);
+            BufferedReader in = new BufferedReader(new InputStreamReader(socket.getInputStream()));
             out.println("PING");
-            String response = in.readLine();
-            return "PONG".equals(response);
-        } catch (Exception e) {
+            return "PONG".equals(in.readLine());
+        } catch (IOException e) {
             return false;
         }
-    }
-
-    /**
-     * Finds the lexicographically lowest node ID that is currently active.
-     */
-    private String determineCoordinator() {
-        String lowestActiveId = currentNodeId; // Start with ourselves
-        
-        for (Map.Entry<String, Boolean> entry : activeStatus.entrySet()) {
-            String peerId = entry.getKey();
-            boolean isActive = entry.getValue();
-            if (isActive) {
-                if (peerId.compareTo(lowestActiveId) < 0) {
-                    lowestActiveId = peerId;
-                }
-            }
-        }
-        return lowestActiveId;
-    }
-
-    public synchronized Map<String, Boolean> getActiveStatus() {
-        return new HashMap<>(activeStatus);
     }
 }

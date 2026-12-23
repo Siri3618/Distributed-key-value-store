@@ -71,7 +71,6 @@ public class KVClient {
         System.out.println("  GET <key>               - Retrieves the value associated with the key");
         System.out.println("  DELETE <key>            - Deletes the key-value pair");
         System.out.println("  PING                    - Tests server connectivity");
-        System.out.println("  CONFIG_RING <vnodes>    - Updates the consistent hash ring size");
         System.out.println("  HELP                    - Prints this list of commands");
         System.out.println("  EXIT / QUIT             - Closes the CLI client");
     }
