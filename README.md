@@ -30,7 +30,7 @@ With the default settings (N=3, W=2, R=2), any single node can crash without a r
 3. **`Store`** and **`VersionedValue`**: The in-memory map. Every value carries the version of the write that produced it, and the higher version always wins.
 4. **`WAL`**: An append-only log on disk (`wal/node-<id>.log`). Every write is handed to the operating system before it is confirmed, so it survives a crash of the node process (but not a power failure, as it is not fsynced). Each record has a CRC32 checksum.
 5. **`HintedHandoff`**: Remembers writes that a replica missed and delivers them when it is back.
-6. **`HeartbeatMonitor`**: Pings peers every 3 seconds, so that requests do not wait for nodes that are known to be down.
+6. **`HeartbeatMonitor`**: Pings peers every 3 seconds, so that requests can skip nodes that are known to be down.
 
 ---
 
@@ -55,7 +55,7 @@ A delete is a write of a *tombstone*, a version without a value. If the key were
 ### What happens when a node fails
 1. Requests keep working immediately. The other replicas are already being asked, so nothing waits for failure detection.
 2. Each coordinator keeps the writes the failed node missed as hints, only the newest version per key.
-3. After 3 missed pings the node is marked dead, and requests skip it. It keeps its place on the ring, because it still owns its data.
+3. After 3 missed pings the node is marked dead. Requests skip it, unless they cannot reach a quorum without it: the mark can be a few seconds out of date, and a node that has just restarted counts again immediately. It keeps its place on the ring, because it still owns its data.
 4. When it restarts, it replays its WAL. An incomplete last record (the process died mid-write, before confirming) is cut off. A damaged record anywhere else stops startup, because skipping it would silently lose data.
 5. The hints are delivered within a few seconds. If the hints were lost because their coordinator crashed too, read repair fixes each key when it is next read. Until then, quorum reads still return the current value.
 6. If fewer than W (or R) replicas are reachable, the request fails with an error instead of returning something that may be wrong.

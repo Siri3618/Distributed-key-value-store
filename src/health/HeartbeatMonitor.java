@@ -17,8 +17,8 @@ import java.util.concurrent.TimeUnit;
 /**
  * HeartbeatMonitor pings every peer every 3 seconds and marks it dead after 3 missed pings in a row.
  *
- * The result is only a hint: requests skip dead peers to save time, and hinted handoff waits until a peer is
- * back. Correctness never depends on it, because a slow or partitioned peer can look dead while it is
+ * The result is only a hint: requests skip dead peers unless they need them to reach a quorum, and hinted
+ * handoff waits until a peer is back. Correctness never depends on it, because a slow or partitioned peer can look dead while it is
  * running, and nodes can disagree about who is alive. Only the quorums decide whether a request succeeds.
  *
  * For the same reason a dead peer keeps its place on the hash ring. It still owns its data, and handing

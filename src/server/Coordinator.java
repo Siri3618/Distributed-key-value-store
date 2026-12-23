@@ -35,6 +35,20 @@ class Coordinator {
         Reply send(String replica) throws IOException;
     }
 
+    /** A request in progress. Used by one thread at a time, only the queue is shared with the replica calls. */
+    private static class Request {
+        final ReplicaCall call;
+        final int replicaCount;
+        final BlockingQueue<Reply> incoming = new LinkedBlockingQueue<>();
+        final List<String> skipped = new ArrayList<>(); // marked dead, and not asked so far
+        int outstanding = 0; // asked, but no reply taken from the queue yet
+
+        Request(ReplicaCall call, int replicaCount) {
+            this.call = call;
+            this.replicaCount = replicaCount;
+        }
+    }
+
     private final KVNode localNode;
     private final ConsistentHashRing ring;
     private final QuorumConfig quorum;
@@ -69,11 +83,11 @@ class Coordinator {
     /** Returns the current value, or null if the key does not exist. */
     String get(String key) throws IOException {
         List<String> replicas = ring.getNodesForKey(key, quorum.replicas());
-        BlockingQueue<Reply> incoming = sendToAll(replicas, replica -> new Reply(replica, readFrom(replica, key), 0, null));
-        List<Reply> replies = awaitQuorum("Read", incoming, replicas.size(), quorum.readQuorum());
+        Request request = send(replicas, replica -> new Reply(replica, readFrom(replica, key), 0, null));
+        List<Reply> replies = awaitQuorum("Read", request, quorum.readQuorum());
 
         VersionedValue newest = newestOf(replies);
-        executor.submit(() -> repair(key, replies, incoming, replicas.size()));
+        executor.submit(() -> repair(key, replies, request));
         return newest == null ? null : newest.value();
     }
 
@@ -96,40 +110,68 @@ class Coordinator {
     private long tryWrite(String key, String value) throws IOException {
         VersionedValue version = localNode.newVersion(value);
         List<String> replicas = ring.getNodesForKey(key, quorum.replicas());
-        BlockingQueue<Reply> incoming = sendToAll(replicas, replica -> new Reply(replica, null, writeTo(replica, key, version), null));
+        Request request = send(replicas, replica -> new Reply(replica, null, writeTo(replica, key, version), null));
 
         long newerTimestamp = 0;
-        for (Reply reply : awaitQuorum("Write", incoming, replicas.size(), quorum.writeQuorum())) {
-            newerTimestamp = Math.max(newerTimestamp, reply.staleTimestamp());
+        try {
+            for (Reply reply : awaitQuorum("Write", request, quorum.writeQuorum())) {
+                newerTimestamp = Math.max(newerTimestamp, reply.staleTimestamp());
+            }
+        } finally {
+            for (String replica : request.skipped) {
+                handoff.store(replica, key, version);
+            }
         }
         localNode.observeTimestamp(newerTimestamp);
         return newerTimestamp;
     }
 
-    /** Calls every replica on its own virtual thread. Exactly one reply per replica arrives in the queue. */
-    private BlockingQueue<Reply> sendToAll(List<String> replicas, ReplicaCall call) {
-        BlockingQueue<Reply> incoming = new LinkedBlockingQueue<>();
+    /** Asks all replicas in parallel, except those marked dead: usually the others are enough. */
+    private Request send(List<String> replicas, ReplicaCall call) {
+        Request request = new Request(call, replicas.size());
         for (String replica : replicas) {
-            executor.submit(() -> {
-                try {
-                    incoming.add(call.send(replica));
-                } catch (IOException e) {
-                    incoming.add(new Reply(replica, null, 0, e));
-                } catch (RuntimeException e) {
-                    incoming.add(new Reply(replica, null, 0, new IOException(e)));
-                }
-            });
+            if (replica.equals(localNode.getNodeId()) || isAlive.test(replica)) {
+                ask(request, replica);
+            } else {
+                request.skipped.add(replica);
+            }
         }
-        return incoming;
+        return request;
     }
 
-    /** Returns as soon as enough replicas succeeded, or fails as soon as that has become impossible. */
-    private List<Reply> awaitQuorum(String operation, BlockingQueue<Reply> incoming, int total, int needed) throws IOException {
+    /** Calls a replica on its own virtual thread. Exactly one reply arrives in the queue. */
+    private void ask(Request request, String replica) {
+        request.outstanding++;
+        executor.submit(() -> {
+            try {
+                request.incoming.add(request.call.send(replica));
+            } catch (IOException e) {
+                request.incoming.add(new Reply(replica, null, 0, e));
+            } catch (RuntimeException e) {
+                request.incoming.add(new Reply(replica, null, 0, new IOException(e)));
+            }
+        });
+    }
+
+    /**
+     * Returns as soon as enough replicas succeeded, or fails as soon as that has become impossible.
+     *
+     * If the quorum cannot be reached without the replicas marked dead, they are asked as well. The mark can
+     * be a few seconds out of date, so a replica that has just restarted must not make a request fail.
+     */
+    private List<Reply> awaitQuorum(String operation, Request request, int needed) throws IOException {
+        int allowedFailures = request.replicaCount - needed;
         List<Reply> successes = new ArrayList<>();
         int failures = 0;
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(REQUEST_TIMEOUT_MS);
-        while (successes.size() < needed && failures <= total - needed) {
-            Reply reply = poll(incoming, deadline);
+        while (successes.size() < needed && failures <= allowedFailures) {
+            if (failures + request.skipped.size() > allowedFailures) {
+                for (String replica : request.skipped) {
+                    ask(request, replica);
+                }
+                request.skipped.clear();
+            }
+            Reply reply = poll(request, deadline);
             if (reply == null) {
                 break; // timed out
             }
@@ -146,9 +188,12 @@ class Coordinator {
         return successes;
     }
 
-    private static Reply poll(BlockingQueue<Reply> incoming, long deadline) {
+    /** Returns the next reply, or null if none arrived before the deadline. */
+    private static Reply poll(Request request, long deadline) {
         try {
-            return incoming.poll(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+            Reply reply = request.incoming.poll(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
+            if (reply != null) request.outstanding--;
+            return reply;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return null;
@@ -160,7 +205,6 @@ class Coordinator {
             return localNode.applyWrite(key, value);
         }
         try {
-            checkAlive(replica);
             return peers.get(replica).write(key, value);
         } catch (IOException e) {
             handoff.store(replica, key, value);
@@ -172,26 +216,18 @@ class Coordinator {
         if (replica.equals(localNode.getNodeId())) {
             return localNode.getStore().get(key);
         }
-        checkAlive(replica);
         return peers.get(replica).read(key);
-    }
-
-    /** Skips replicas that are known to be down, instead of waiting for the connection to fail. */
-    private void checkAlive(String replica) throws IOException {
-        if (!isAlive.test(replica)) {
-            throw new IOException(replica + " is down");
-        }
     }
 
     /**
      * Read repair: runs after the client has its answer. Collects the remaining replies and sends the newest
      * version to every replica that returned an older one.
      */
-    private void repair(String key, List<Reply> firstReplies, BlockingQueue<Reply> incoming, int total) {
+    private void repair(String key, List<Reply> firstReplies, Request request) {
         List<Reply> replies = new ArrayList<>(firstReplies);
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(REQUEST_TIMEOUT_MS);
-        for (int i = firstReplies.size(); i < total; i++) {
-            Reply reply = poll(incoming, deadline);
+        while (request.outstanding > 0) {
+            Reply reply = poll(request, deadline);
             if (reply == null) break;
             if (reply.error() == null) replies.add(reply);
         }

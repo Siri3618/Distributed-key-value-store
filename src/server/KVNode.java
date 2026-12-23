@@ -183,6 +183,7 @@ public class KVNode {
     public Store getStore() { return store; }
     Coordinator getCoordinator() { return coordinator; }
     HintedHandoff getHandoff() { return handoff; }
+    HeartbeatMonitor getHeartbeatMonitor() { return heartbeatMonitor; }
 
     /**
      * Entry point to launch a single node.

@@ -260,8 +260,29 @@ class ClusterTest {
             assertEquals("OK", c.send("PUT k v"));
             nodes.get(1).stop();
             nodes.get(2).stop();
-            assertEquals("ERROR Read quorum not reached: 1 of 2 required replicas answered", c.send("GET k"));
-            assertEquals("ERROR Write quorum not reached: 1 of 2 required replicas answered", c.send("PUT k v2"));
+            // The number of replicas in the message varies: both failures can arrive before the local answer
+            String read = c.send("GET k");
+            assertTrue(read.startsWith("ERROR Read quorum not reached"), read);
+            String write = c.send("PUT k v2");
+            assertTrue(write.startsWith("ERROR Write quorum not reached"), write);
+        }
+    }
+
+    @Test
+    void restartedNodeCountsTowardsTheQuorumBeforeHeartbeatsNoticeIt() throws Exception {
+        startCluster(3);
+        try (Connection c = new Connection(ports[1])) {
+            assertEquals("OK", c.send("PUT k v"));
+            nodes.get(2).stop();
+            waitFor("node-2 to mark node-3 dead", 30_000, () -> !nodes.get(1).getHeartbeatMonitor().isAlive("node-3"));
+
+            // node-3 is back and node-1 dies, so two of three are up. But node-2 still believes that node-3 is
+            // dead and node-1 is alive.
+            restartNode(2);
+            nodes.get(0).stop();
+            assertEquals("VALUE v", c.send("GET k"));
+            assertEquals("OK", c.send("PUT k v2"));
+            assertEquals("VALUE v2", c.send("GET k"));
         }
     }
 
